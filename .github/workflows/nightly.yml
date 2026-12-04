@@ -1,0 +1,142 @@
+name: nightly-search
+
+on:
+  schedule:
+    - cron: "17 9 * * *"   # 09:17 UTC = 1:17 AM Pacific (standard time)
+  workflow_dispatch:        # "Run workflow" button for a manual run
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-search
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      battery: ${{ steps.t.outputs.battery }}
+      a5: ${{ steps.t.outputs.a5 }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: t
+        run: |
+          echo "battery=$(python3 -c 'import json;print(json.dumps(json.load(open("targets.json"))["battery"]))')" >> "$GITHUB_OUTPUT"
+          echo "a5=$(python3 -c 'import json;print(json.dumps(json.load(open("targets.json"))["a5"]))')" >> "$GITHUB_OUTPUT"
+
+  battery:
+    needs: plan
+    if: needs.plan.outputs.battery != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.battery) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Refuse to run without the encryption password
+        env:
+          HIT_PASSWORD: ${{ secrets.HIT_PASSWORD }}
+        run: |
+          if [ -z "$HIT_PASSWORD" ]; then
+            echo "Secret HIT_PASSWORD is not set. Refusing to run so results cannot leak."; exit 1
+          fi
+      - run: pip install numpy networkx
+      - name: Sanity checks (a failure stops this target)
+        run: python graph_battery.py --tests-only --only ${{ matrix.target }}
+      - name: Search for 5.5 hours
+        run: timeout -s INT 19800 python graph_battery.py --only ${{ matrix.target }} --seconds 900 --outdir out/${{ matrix.target }} || true
+      - name: Encrypt results (nothing readable leaves this machine)
+        if: always()
+        env:
+          HIT_PASSWORD: ${{ secrets.HIT_PASSWORD }}
+        run: |
+          mkdir -p out && tar czf out.tgz out
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in out.tgz -out battery-${{ matrix.target }}.tgz.enc -pass env:HIT_PASSWORD
+          rm -rf out out.tgz
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: battery-${{ matrix.target }}
+          path: battery-${{ matrix.target }}.tgz.enc
+          if-no-files-found: ignore
+
+  a5:
+    needs: plan
+    if: needs.plan.outputs.a5 != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        n: ${{ fromJSON(needs.plan.outputs.a5) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Refuse to run without the encryption password
+        env:
+          HIT_PASSWORD: ${{ secrets.HIT_PASSWORD }}
+        run: |
+          if [ -z "$HIT_PASSWORD" ]; then
+            echo "Secret HIT_PASSWORD is not set. Refusing to run so results cannot leak."; exit 1
+          fi
+      - run: pip install numpy python-sat
+      - name: Sanity checks
+        run: python counterexample_hunter.py --tests-only --only A5
+      - name: SAT + tabu for 5.5 hours
+        run: timeout -s INT 19800 python counterexample_hunter.py --only A5 --a5-n ${{ matrix.n }} --a5-sat-share 0.95 --seconds 19500 --rounds 1 --outdir out/A5-n${{ matrix.n }} || true
+      - name: Encrypt results (nothing readable leaves this machine)
+        if: always()
+        env:
+          HIT_PASSWORD: ${{ secrets.HIT_PASSWORD }}
+        run: |
+          mkdir -p out && tar czf out.tgz out
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in out.tgz -out a5-n${{ matrix.n }}.tgz.enc -pass env:HIT_PASSWORD
+          rm -rf out out.tgz
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: a5-n${{ matrix.n }}
+          path: a5-n${{ matrix.n }}.tgz.enc
+          if-no-files-found: ignore
+
+  collect:
+    needs: [battery, a5]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Decrypt, summarise publicly, re-encrypt the full data
+        env:
+          HIT_PASSWORD: ${{ secrets.HIT_PASSWORD }}
+        run: |
+          set -e
+          D=$(date -u +%F)
+          mkdir -p decrypted results/private
+          for f in $(find artifacts -name '*.tgz.enc'); do
+            n=$(basename "$f" .tgz.enc); mkdir -p "decrypted/$n"
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in "$f" -out tmp.tgz -pass env:HIT_PASSWORD
+            tar xzf tmp.tgz -C "decrypted/$n"; rm tmp.tgz
+          done
+          python3 collect.py decrypted
+          tar czf night.tgz decrypted
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in night.tgz -out "results/private/$D.tgz.enc" -pass env:HIT_PASSWORD
+          rm -rf decrypted night.tgz artifacts
+      - name: Commit results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898699+github-actions[bot]@users.noreply.github.com"
+          git add results
+          git diff --cached --quiet || git commit -m "Nightly results $(date -u +%F)"
+          git pull --rebase --autostash
+          git push
