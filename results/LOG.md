@@ -1,0 +1,3 @@
+
+## 2026-12-04
+- A5: best 6.0 over 1 configs
