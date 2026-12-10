@@ -1,0 +1,12 @@
+{
+  "date_utc": "2026-12-10",
+  "runs": {
+    "A5": {
+      "n=18": {
+        "best": 6.0,
+        "status": ""
+      }
+    }
+  },
+  "certified_hits": []
+}
