@@ -1,12 +1,5 @@
 {
-  "date_utc": "2026-12-19",
-  "runs": {
-    "A5": {
-      "n=18": {
-        "best": 6.0,
-        "status": ""
-      }
-    }
-  },
+  "date_utc": "2026-12-20",
+  "runs": {},
   "certified_hits": []
 }
